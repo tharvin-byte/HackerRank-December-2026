@@ -1,0 +1,19 @@
+# Local secrets, venvs, caches, and submission artifacts (per AGENTS.md & SUBMISSION.md)
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.pyc
+log.txt
+output.csv
+code.zip
+chat_transcript.zip
+agent-trace.zip
+submission-stage/
+code/traces/
+code/traces_sample/
+code/cache/
+code/sample_pred.csv
+code/evaluation/sample_evaluation.md
+code/evaluation/sample_usage_report.md
