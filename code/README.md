@@ -91,5 +91,5 @@ python code/evaluation/main.py --samples --eval-md code/evaluation/sample_evalua
 
 ## Model Costs & Nondeterminism Notes
 
-- **Token & cost reporting:** Exact model call counts, input/cached/output token totals, per-request averages, and estimated USD costs for the final 500-case run are recorded in `evaluation/usage_report.md` (total estimated cost under \$0.75 across all 500 scored requests plus one-time media indexing on `gemini-3.5-flash-lite`).
+- **Token & cost reporting:** Exact model call counts, input/cached/output token totals, per-request averages, and estimated USD costs for the final 500-case run are recorded in `evaluation/usage_report.md` (318 total calls, \$0.7006 total estimated cost: all 500 scored requests plus 68 batched media files on `gemini-3.5-flash-lite` at \$0.5507, and the initial 9 one-time media index entries on `gemini-4-hydrogen` at \$0.1499).
 - **Determinism & variance:** All SQL filtering, metric calculations, budget allocations, and verification checks are deterministic Python (`allocator.py`, `metrics.py`, `verifier.py`). All Gemini calls use `temperature=0.0` with Pydantic structured JSON schemas, though minor wording variance in `rationale`, creative phrasing, or qualitative rule extraction can still occur across runs due to LLM inference nondeterminism.

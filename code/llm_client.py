@@ -64,7 +64,7 @@ def estimate_cost_usd(
     cached_input_tokens: int,
     output_tokens: int,
 ) -> float:
-    rates = MODEL_PRICING_PER_1M.get(model, MODEL_PRICING_PER_1M["gemini-4-hydrogen"])
+    rates = MODEL_PRICING_PER_1M.get(model, MODEL_PRICING_PER_1M["gemini-3.5-flash-lite"])
     uncached_in = max(0, input_tokens - cached_input_tokens)
     return (
         (uncached_in / 1_000_000.0) * rates["input"]
@@ -95,7 +95,7 @@ class GeminiStructuredClient:
         rpm: Optional[float] = None,
     ) -> None:
         load_api_env(repo_root)
-        self.model = model or os.environ.get("GEMINI_MODEL", "gemini-4-hydrogen")
+        self.model = model or os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
         self.max_retries = max_retries
         env_rpm = os.environ.get("GEMINI_RPM", "").strip()
         self.rpm = rpm if rpm is not None else (float(env_rpm) if env_rpm else 0.0)
