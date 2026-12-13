@@ -29,18 +29,28 @@ from schemas import (
 )
 
 
-BOILERPLATE_LIMIT_PHRASES = (
-    "placement approval for this variant and segment",
-    "current signed spend clearance for this placement",
-    "current approved ceiling for this delivery line",
-    "approved local backup capacity",
-    "signed placement clearance for the current rollout",
-    "operations cleared up to $",
-    "the available stock supports only $",
-    "the dealer can support $",
-    "the dealer on this route has no remaining eligible appointments",
-    "updated operations approval for ",
-    "the creative names the other market",
+EXACT_BOILERPLATE_REASONS = {
+    "placement approval for this variant and segment.",
+    "current signed spend clearance for this placement.",
+    "current approved ceiling for this delivery line.",
+    "approved local backup capacity.",
+    "signed placement clearance for the current rollout.",
+    "the dealer on this route has no remaining eligible appointments.",
+    "the creative names the other market's parlour.",
+}
+
+PURE_NUMERIC_CAP_PATTERNS = (
+    re.compile(r"^[a-z0-9\s\-&']+ operations cleared up to \$\d+(?:\.\d+)? of additional spend for this placement and variant\.$", re.I),
+    re.compile(r"^the available stock supports only \$\d+(?:\.\d+)? of additional spend for this version in the scope\.$", re.I),
+    re.compile(r"^the dealer can support \$\d+(?:\.\d+)? of additional spend in this window\.$", re.I),
+    re.compile(r"^updated operations approval for [^.]+\. availability is local and cannot be transferred\.$", re.I),
+)
+
+CAVEAT_KEYWORDS_RE = re.compile(
+    r"\b(per arm|for each arm|setup|talent clearance|test slot|allow .* days|start date|"
+    r"visibly|only approved|signed off|cannot be used|must show|body copy|language|"
+    r"sku|colorway|contrasting|playback|window|contribution|indivisible|superseded)\b",
+    re.I,
 )
 
 CONTRIBUTION_PAT = re.compile(
@@ -138,9 +148,11 @@ def parse_deterministic_rules(bundle: CaseBundle) -> Tuple[ExtractedRules, bool]
             )
             continue
 
-        # Known pure-cap boilerplate (no qualitative rule beyond numeric max_spend_usd / remaining_capacity)
-        if any(bp in low for bp in BOILERPLATE_LIMIT_PHRASES):
-            continue
+        # Exact full-sentence pure-cap boilerplate ONLY (never substring match!)
+        # If any caveat/test-slot/qualitative keyword appears, always escalate to LLM.
+        if not CAVEAT_KEYWORDS_RE.search(rsn):
+            if low in EXACT_BOILERPLATE_REASONS or any(p.match(rsn) for p in PURE_NUMERIC_CAP_PATTERNS):
+                continue
 
         # Any other non-trivial active ad_limit reason -> escalate to LLM rule extraction!
         needs_llm = True

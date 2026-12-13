@@ -50,9 +50,12 @@ def _sanitize_comparisons(
     comps: List[Dict[str, Any]],
     question: str,
     ab_summaries: Optional[Dict[str, Dict[str, Any]]] = None,
+    python_test_feasibility: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
-    has_test_price = bool(TEST_PRICE_RE.search(question or ""))
-    has_test_deadline = bool(TEST_DEADLINE_RE.search(question or ""))
+    has_test_price = bool(TEST_PRICE_RE.search(question or "")) or (python_test_feasibility is not None)
+    has_test_deadline = bool(TEST_DEADLINE_RE.search(question or "")) or (
+        python_test_feasibility is not None and "fits_deadline" in python_test_feasibility
+    )
     ab_summaries = ab_summaries or {}
     cleaned: List[Dict[str, Any]] = []
     for c in comps:
@@ -63,7 +66,6 @@ def _sanitize_comparisons(
             item.pop("available_for_test_usd", None)
             item.pop("fits_budget", None)
             item.pop("fits_deadline", None)
-            # Backfill varied / held_fixed from DB ab_tests if LLM left them empty
             cid = item.get("comparison_id")
             if cid and cid in ab_summaries:
                 arms_map = ab_summaries[cid].get("arms", {})
@@ -77,12 +79,22 @@ def _sanitize_comparisons(
         elif item.get("status") == "proposed":
             item["comparison_id"] = None
             item.pop("finding", None)
-            if not has_test_price:
-                item.pop("estimated_cost_usd", None)
-                item.pop("available_for_test_usd", None)
-                item.pop("fits_budget", None)
-            if not has_test_deadline:
-                item.pop("fits_deadline", None)
+            # Always enforce Python-computed test feasibility numbers when present!
+            if python_test_feasibility is not None:
+                item["estimated_cost_usd"] = python_test_feasibility["estimated_cost_usd"]
+                item["available_for_test_usd"] = python_test_feasibility["available_for_test_usd"]
+                item["fits_budget"] = python_test_feasibility["fits_budget"]
+                if "fits_deadline" in python_test_feasibility:
+                    item["fits_deadline"] = python_test_feasibility["fits_deadline"]
+                elif not has_test_deadline:
+                    item.pop("fits_deadline", None)
+            else:
+                if not has_test_price:
+                    item.pop("estimated_cost_usd", None)
+                    item.pop("available_for_test_usd", None)
+                    item.pop("fits_budget", None)
+                if not has_test_deadline:
+                    item.pop("fits_deadline", None)
         cleaned.append(item)
     return cleaned
 
@@ -247,6 +259,7 @@ def write_plan_narrative(
     visual_verdicts: List[Dict[str, Any]],
     media_cache: Dict[str, Any],
     client: GeminiStructuredClient,
+    python_test_feasibility: Optional[Dict[str, Any]] = None,
     verifier_feedback: Optional[List[str]] = None,
 ) -> Tuple[Dict[str, Any], CallUsage]:
     """Generate creative recs, comparisons, evidence refs, and rationale grounded in fixed Python outputs."""
@@ -359,6 +372,7 @@ def write_plan_narrative(
             "mode_used": allocation_result.mode_used,
             "notes": allocation_result.notes,
         },
+        "python_test_feasibility": python_test_feasibility,
         "candidates": cand_summary,
         "completed_ab_tests": ab_summaries,
         "video_segment_metrics": _format_video_segments(bundle),
@@ -385,6 +399,7 @@ def write_plan_narrative(
         [_clean_dict(c.model_dump(), {"comparison_id"}) for c in parsed.comparisons],
         req.get("question", ""),
         ab_summaries=ab_summaries,
+        python_test_feasibility=python_test_feasibility,
     )
     evidence_refs = _ensure_evidence_refs(
         [e.model_dump() for e in parsed.evidence_refs],
@@ -525,6 +540,7 @@ def write_campaign_narrative_batch(
                     "unallocated_budget_usd": alloc_res.unallocated_budget_usd,
                     "mode_used": alloc_res.mode_used,
                 },
+                "python_test_feasibility": ctx.get("python_test_feasibility"),
                 "candidates": cand_rows,
                 "completed_ab_tests": ctx["ab_summaries"],
                 "video_segment_metrics": _format_video_segments(b),
@@ -568,6 +584,7 @@ def write_campaign_narrative_batch(
                 [_clean_dict(c.model_dump(), {"comparison_id"}) for c in item.comparisons],
                 q_txt,
                 ab_summaries=ab_s,
+                python_test_feasibility=ctx.get("python_test_feasibility") if ctx else None,
             ),
             "evidence_refs": refs,
             "rationale": " ".join((item.rationale or "").split()),

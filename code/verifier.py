@@ -21,7 +21,7 @@ import sqlite3
 from typing import Any, Dict, List, Optional, Tuple
 
 from data_loader import CaseBundle, DatasetLoader
-from metrics import compute_case_candidates
+from metrics import compute_case_candidates, evaluate_guardrail
 from rule_extractor import parse_deterministic_rules
 from schemas import ExtractedRules, VerificationResult
 
@@ -178,6 +178,52 @@ class PlanVerifier:
                 )
 
         # Check per-(scope, ad) caps, capacity, guardrail, primary validity
+        combined_bundle_mode = bool(
+            effective_rules
+            and effective_rules.discrete_options
+            and effective_rules.apply_secondary_limit_to_combined_rollout
+        )
+        if combined_bundle_mode and pair_spend:
+            # Find an exact non-conflicting subset of discrete options matching pair_spend
+            opts = effective_rules.discrete_options
+            n_opts = len(opts)
+            matched_legs = None
+            for mask in range(1, 1 << n_opts):
+                chosen = [opts[i] for i in range(n_opts) if mask & (1 << i)]
+                chosen_ids = {o.option_id for o in chosen}
+                if any(c_id in chosen_ids for o in chosen for c_id in o.conflicts_with):
+                    continue
+                subset_spend: Dict[Tuple[str, str], float] = {}
+                legs_flat = []
+                for o in chosen:
+                    for lg in o.legs:
+                        subset_spend[(lg.scope_id, lg.ad_id)] = subset_spend.get((lg.scope_id, lg.ad_id), 0.0) + lg.spend_usd
+                        legs_flat.append(lg)
+                if set(subset_spend.keys()) == set(pair_spend.keys()) and all(
+                    abs(subset_spend[k] - pair_spend[k]) <= 1e-2 for k in pair_spend
+                ):
+                    matched_legs = legs_flat
+                    break
+            if matched_legs is None:
+                errors.append(
+                    "Allocated spend does not match any valid non-conflicting discrete option subset."
+                )
+            else:
+                tot_num = sum(l.projected_sec_numerator for l in matched_legs)
+                tot_den = sum(l.projected_sec_denominator for l in matched_legs)
+                if tot_den > 0:
+                    comb_pct = (tot_num / tot_den) * 100.0
+                    if not evaluate_guardrail(
+                        comb_pct,
+                        request["secondary_operator"],
+                        float(request["secondary_limit_pct"]),
+                        "confirmed",
+                    ):
+                        errors.append(
+                            f"Combined discrete bundle violates secondary guardrail: "
+                            f"{comb_pct:.2f}% fails {request['secondary_operator']} {request['secondary_limit_pct']}%"
+                        )
+
         for (sid, aid), spent in pair_spend.items():
             c = cand_map.get((sid, aid))
             if c is None:
@@ -203,16 +249,17 @@ class PlanVerifier:
                         f"allocated {spent:.2f} > capacity_cap {c.capacity_spend_cap_usd:.2f}"
                     )
 
-            # Secondary metric guardrail check
-            if c.secondary.status != "confirmed":
-                errors.append(
-                    f"Allocated ({sid}, {aid}) has non-confirmed secondary metric ({c.secondary.status})"
-                )
-            elif c.secondary.meets_limit is not True:
-                errors.append(
-                    f"Allocated ({sid}, {aid}) violates secondary guardrail: "
-                    f"{c.secondary.name}={c.secondary.value}% fails {c.secondary.operator} {c.secondary.limit}%"
-                )
+            # Secondary metric guardrail check (per-leg unless combined discrete bundle mode governs rollout)
+            if not combined_bundle_mode:
+                if c.secondary.status != "confirmed":
+                    errors.append(
+                        f"Allocated ({sid}, {aid}) has non-confirmed secondary metric ({c.secondary.status})"
+                    )
+                elif c.secondary.meets_limit is not True:
+                    errors.append(
+                        f"Allocated ({sid}, {aid}) violates secondary guardrail: "
+                        f"{c.secondary.name}={c.secondary.value}% fails {c.secondary.operator} {c.secondary.limit}%"
+                    )
 
             # Primary metric check
             if c.primary.status not in ("confirmed", "projected") or c.primary.value is None:

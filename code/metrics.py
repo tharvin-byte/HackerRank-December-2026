@@ -7,6 +7,8 @@ function, and cases requiring math outside these functions are explicitly flagge
 from __future__ import annotations
 
 import math
+import re
+from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 from data_loader import CaseBundle
@@ -169,23 +171,186 @@ def compute_test_feasibility(
     decision_deadline: Optional[str] = None,
     delivery_days: Optional[int] = None,
     reporting_window_days: Optional[int] = None,
+    needed_per_arm: Optional[int] = None,
+    available_per_arm: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Fixed, tested formula for proposed A/B test budget and deadline feasibility."""
-    from datetime import date, timedelta
-
+    """Fixed, tested formula for proposed A/B test budget, sample size, and deadline feasibility."""
     est_cost = round(arm_cost_usd * num_arms + one_time_fee_usd, 2)
     result: Dict[str, Any] = {
         "estimated_cost_usd": est_cost,
         "available_for_test_usd": round(available_for_test_usd, 2),
         "fits_budget": est_cost <= available_for_test_usd + 1e-9,
     }
+    if needed_per_arm is not None and available_per_arm is not None:
+        result["needed_per_arm"] = needed_per_arm
+        result["available_per_arm"] = available_per_arm
+        result["fits_sample_size"] = needed_per_arm <= available_per_arm
     if as_of and decision_deadline and delivery_days is not None and reporting_window_days is not None:
         start_d = date.fromisoformat(as_of)
         deadline_d = date.fromisoformat(decision_deadline)
         settle_d = start_d + timedelta(days=delivery_days + reporting_window_days)
+        result["delivery_days"] = delivery_days
+        result["reporting_window_days"] = reporting_window_days
         result["expected_settle_date"] = settle_d.isoformat()
         result["fits_deadline"] = settle_d <= deadline_d
     return result
+
+
+_WORD_NUMS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+}
+_MONTH_MAP = {
+    "january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6,
+    "july": 7, "august": 8, "september": 9, "october": 10, "november": 11, "december": 12,
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "jun": 6, "jul": 7, "aug": 8,
+    "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+
+
+def _parse_int_or_word(tok: str) -> Optional[int]:
+    t = tok.strip().lower()
+    if t.isdigit():
+        return int(t)
+    return _WORD_NUMS.get(t)
+
+
+def _parse_month_day(text: str, default_year: int) -> Optional[str]:
+    m_iso = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", text)
+    if m_iso:
+        return m_iso.group(1)
+    m_md = re.search(
+        r"\b(january|february|march|april|may|june|july|august|september|october|november|december|"
+        r"jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)\.?\s+(\d{1,2})\b",
+        text,
+        re.I,
+    )
+    if m_md:
+        mon = _MONTH_MAP[m_md.group(1).lower()]
+        day = int(m_md.group(2))
+        return date(default_year, mon, day).isoformat()
+    return None
+
+
+def extract_and_compute_test_feasibility(
+    bundle: CaseBundle,
+    available_for_test_usd: float,
+) -> Optional[Dict[str, Any]]:
+    """Deterministically parse test pricing, pacing, and settlement dates from question + active limits.
+
+    Calls compute_test_feasibility() so Python — not the LLM — performs all test budget
+    and calendar settlement arithmetic whenever pricing/slot quotes are present.
+    """
+    req = bundle.request
+    q = req.get("question", "") or ""
+    active_texts = [
+        info.active_limit["reason"]
+        for info in bundle.ad_limits.values()
+        if info.active_limit and info.active_limit.get("reason")
+    ]
+    combined = q + "\n" + "\n".join(active_texts)
+
+    # 1. Per-arm media cost
+    m_arm = re.search(
+        r"\$(\d+(?:\.\d+)?)\s*(?:of media\s*)?(?:per arm|for each arm|each arm)",
+        combined,
+        re.I,
+    )
+    if not m_arm:
+        m_arm = re.search(
+            r"(?:media(?: floor)? is|experiment at|reserve.*?at)\s*\$(\d+(?:\.\d+)?)\s*(?:of media\s*)?(?:for each arm|per arm|each arm)",
+            combined,
+            re.I,
+        )
+    if not m_arm:
+        return None
+
+    arm_cost = float(m_arm.group(1))
+
+    # 2. One-time setup/readout fee
+    fee = 0.0
+    if not re.search(r"no setup charge|without setup fee|\$0 setup", combined, re.I):
+        m_fee = re.search(
+            r"(?:setup|readout|one-time|production)(?:\s+\w+){0,3}\s+(?:is|of|at|fee(?:\s+of)?)\s*\$(\d+(?:\.\d+)?)",
+            combined,
+            re.I,
+        )
+        if not m_fee:
+            m_fee = re.search(r"\$(\d+(?:\.\d+)?)\s*(?:once|one-time|setup)", combined, re.I)
+        if m_fee:
+            fee = float(m_fee.group(1))
+
+    # 3. Sample size & delivery pacing (if specified)
+    needed = avail_arm = daily_cap = delivery_days = None
+    m_need = re.search(r"(?:takes|book|needs?)\s+(\d+)\s+(?:unique|distinct|eligible)", combined, re.I)
+    m_avail = re.search(r"(\d+)\s+available\s+per\s+arm", combined, re.I)
+    m_daily = re.search(
+        r"(?:(?:assign(?:ed)?|room to assign)\s+(\d+)\s+per\s+arm\s+(?:each|per)\s+day"
+        r"|(\d+)\s+assigned\s+per\s+arm\s+(?:each|per)\s+day)",
+        combined,
+        re.I,
+    )
+    if m_need:
+        needed = int(m_need.group(1))
+    if m_avail:
+        avail_arm = int(m_avail.group(1))
+    if m_daily:
+        daily_cap = int(m_daily.group(1) or m_daily.group(2))
+    if needed is not None and daily_cap and daily_cap > 0:
+        delivery_days = math.ceil(needed / daily_cap)
+    else:
+        m_dd = re.search(r"(\d+|one|two|three|four|five|six|seven)\s+days?\s+(?:of|to)\s+(?:run|deliver)", combined, re.I)
+        if m_dd:
+            delivery_days = _parse_int_or_word(m_dd.group(1))
+
+    # 4. Review / reporting days after delivery
+    review_days = None
+    m_rev = re.search(
+        r"allow\s+(\d+|one|two|three|four|five|six|seven)\s+days?\s+after\s+delivery",
+        combined,
+        re.I,
+    )
+    if m_rev:
+        review_days = _parse_int_or_word(m_rev.group(1))
+
+    # 5. Start date & target test deadline (if specified in text)
+    base_year = int(req["as_of"][:4])
+    start_date_str = req["as_of"]
+    m_start = re.search(
+        r"(?:begins|starts|slot is|opens on)\s+((?:20\d{2}-\d{2}-\d{2})|(?:[A-Za-z]+\.?\s+\d{1,2}))",
+        combined,
+        re.I,
+    )
+    if m_start:
+        parsed_sd = _parse_month_day(m_start.group(1), base_year)
+        if parsed_sd:
+            start_date_str = parsed_sd
+
+    target_deadline = None
+    m_td = re.search(
+        r"(?:by the|by|before the|before)\s+((?:20\d{2}-\d{2}-\d{2})|(?:(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)\.?\s+\d{1,2}))\s*(?:readout|decision|deadline|cut|launch|review)?",
+        q,
+        re.I,
+    )
+    if m_td:
+        target_deadline = _parse_month_day(m_td.group(1), base_year)
+
+    res = compute_test_feasibility(
+        arm_cost_usd=arm_cost,
+        num_arms=2,
+        one_time_fee_usd=fee,
+        available_for_test_usd=available_for_test_usd,
+        as_of=start_date_str,
+        decision_deadline=target_deadline,
+        delivery_days=delivery_days,
+        reporting_window_days=review_days,
+        needed_per_arm=needed,
+        available_per_arm=avail_arm,
+    )
+    res["start_date"] = start_date_str
+    if target_deadline:
+        res["target_deadline"] = target_deadline
+    return res
 
 
 def _find_override(

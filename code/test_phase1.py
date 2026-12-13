@@ -10,13 +10,16 @@ import os
 import unittest
 
 from allocator import allocate_budget
-from data_loader import DatasetLoader
+from data_loader import CaseBundle, DatasetLoader
 from metrics import (
     compute_case_candidates,
     compute_projected_reservation_net_value,
     compute_test_feasibility,
+    extract_and_compute_test_feasibility,
 )
+from rule_extractor import parse_deterministic_rules
 from schemas import (
+    ActiveLimitInfo,
     AdContributionOverride,
     DiscreteBookingOption,
     DiscreteOptionLeg,
@@ -209,6 +212,166 @@ class TestPhase1DeterministicCore(unittest.TestCase):
         self.assertIn("violates secondary guardrail", joined)
         self.assertIn("Cutoff violation", joined)
         self.assertIn("status=pending", joined)
+
+    def test_extract_and_compute_test_feasibility_parses_slot_quotes(self) -> None:
+        fake_req = {
+            "case_id": "case_synth",
+            "as_of": "2026-01-27",
+            "question": "Reserve the rollout first. Price the test and decide whether both arms can report by January 31.",
+        }
+        fake_lim = ActiveLimitInfo(
+            scope_id="scope_1",
+            ad_id="ad_1",
+            active_limit={
+                "limit_id": "ad-limit_1",
+                "reason": (
+                    "Signed placement clearance for the current rollout. "
+                    "The separate test slot is January 28. "
+                    "The agreed media floor is $22 for each arm and the experiment readout setup is $6 once. "
+                    "Each arm must book 15 distinct eligible recipients, with 34 available per arm in total "
+                    "and 18 assigned per arm per day. Allow two days after delivery for fulfillment reports."
+                ),
+            },
+            upcoming_limits=[],
+        )
+        bundle = CaseBundle(
+            request=fake_req,
+            brief_path=None,
+            brief_text="",
+            scopes=[],
+            ads={},
+            deliveries=[],
+            outcome_reports={},
+            secondary_reports={},
+            ad_limits={("scope_1", "ad_1"): fake_lim},
+            ab_tests={},
+            video_segments={},
+        )
+        res = extract_and_compute_test_feasibility(bundle, available_for_test_usd=50.0)
+        self.assertIsNotNone(res)
+        self.assertEqual(res["estimated_cost_usd"], 50.0)
+        self.assertTrue(res["fits_budget"])
+        self.assertEqual(res["needed_per_arm"], 15)
+        self.assertEqual(res["available_per_arm"], 34)
+        self.assertTrue(res["fits_sample_size"])
+        self.assertEqual(res["delivery_days"], 1)
+        self.assertEqual(res["reporting_window_days"], 2)
+        self.assertEqual(res["expected_settle_date"], "2026-01-31")
+        self.assertTrue(res["fits_deadline"])
+
+    def test_boilerplate_prefix_with_caveat_is_never_skipped(self) -> None:
+        def _make_bundle(reason: str) -> CaseBundle:
+            return CaseBundle(
+                request={"case_id": "case_synth", "as_of": "2026-01-27", "question": "Allocate budget cleanly."},
+                brief_path=None,
+                brief_text="",
+                scopes=[],
+                ads={},
+                deliveries=[],
+                outcome_reports={},
+                secondary_reports={},
+                ad_limits={
+                    ("scope_1", "ad_1"): ActiveLimitInfo(
+                        scope_id="scope_1",
+                        ad_id="ad_1",
+                        active_limit={"limit_id": "ad-limit_1", "reason": reason, "max_spend_usd": 100.0},
+                        upcoming_limits=[],
+                    )
+                },
+                ab_tests={},
+                video_segments={},
+            )
+
+        # Pure exact boilerplate skips LLM
+        _, needs_pure = parse_deterministic_rules(
+            _make_bundle("Signed placement clearance for the current rollout.")
+        )
+        self.assertFalse(needs_pure)
+
+        # Same boilerplate prefix PLUS extra caveat MUST NOT skip LLM!
+        _, needs_caveat = parse_deterministic_rules(
+            _make_bundle(
+                "Signed placement clearance for the current rollout. "
+                "London talent clearance applies only to this slot; media is $23 per arm."
+            )
+        )
+        self.assertTrue(needs_caveat)
+
+    def test_verifier_combined_discrete_bundle_passes_valid_and_rejects_invalid(self) -> None:
+        req = self.sample_reqs["case_01"]
+        bundle = self.loader.load_case(req)
+        cands = compute_case_candidates(bundle)
+        # Pick one confirmed-fail leg (Boston ad_13: 12% > 10%) and one confirmed-pass leg (Seattle ad_13)
+        fail_leg = next(c for c in cands if c.secondary.status == "confirmed" and c.secondary.meets_limit is False)
+        pass_leg = next(
+            c for c in cands if c.secondary.status == "confirmed" and c.secondary.meets_limit is True and c.scope_id != fail_leg.scope_id
+        )
+        opts = [
+            DiscreteBookingOption(
+                option_id="opt_A",
+                legs=[DiscreteOptionLeg(fail_leg.scope_id, fail_leg.ad_id, 60.0, 12, 3, 20)],  # 15% alone > 10%
+                conflicts_with=["opt_bundle"],
+            ),
+            DiscreteBookingOption(
+                option_id="opt_B",
+                legs=[DiscreteOptionLeg(pass_leg.scope_id, pass_leg.ad_id, 60.0, 8, 1, 20)],  # 5% alone
+                conflicts_with=["opt_bundle"],
+            ),
+            DiscreteBookingOption(
+                option_id="opt_bundle",
+                legs=[
+                    DiscreteOptionLeg(fail_leg.scope_id, fail_leg.ad_id, 40.0, 10, 1, 12),
+                    DiscreteOptionLeg(pass_leg.scope_id, pass_leg.ad_id, 55.0, 7, 1, 18),
+                ],
+                conflicts_with=["opt_A", "opt_B"],
+            ),
+        ]
+        rules = ExtractedRules(discrete_options=opts, apply_secondary_limit_to_combined_rollout=True)
+        # Valid combined rollout: opt_A + opt_B => 4/40 = 10.0% <= 10.0%, spend 120, unalloc 60
+        good_row = {
+            "case_id": "case_01",
+            "allocations_json": json.dumps(
+                [
+                    {"ad_variant_id": fail_leg.ad_id, "scope": {"scope_id": fail_leg.scope_id}, "allocation_usd": 60},
+                    {"ad_variant_id": pass_leg.ad_id, "scope": {"scope_id": pass_leg.scope_id}, "allocation_usd": 60},
+                ],
+                separators=(",", ":"),
+            ),
+            "unallocated_budget_usd": "60",
+            "decision_metrics_json": "[]",
+            "creative_recommendations_json": json.dumps(
+                [{"ad_variant_id": pass_leg.ad_id, "element": "opening", "proposed_change": "Lead with phone shot."}],
+                separators=(",", ":"),
+            ),
+            "comparisons_json": json.dumps(
+                [
+                    {
+                        "status": "proposed",
+                        "comparison_id": None,
+                        "arms": ["current", "phone shot first"],
+                        "varied": ["opening scene"],
+                        "held_fixed": ["audience", "copy"],
+                        "decision_rule": "Switch if cost/order improves with uninstalls <= 10%.",
+                    }
+                ],
+                separators=(",", ":"),
+            ),
+            "evidence_refs_json": json.dumps([{"source_id": "case_01", "detail": "ok"}], separators=(",", ":")),
+            "rationale": "Combined discrete rollout passes 10% cap.",
+        }
+        v_good = self.verifier.verify_row(req, good_row, bundle=bundle, rules=rules)
+        self.assertTrue(v_good.passed, msg=f"Expected PASS, got errors: {v_good.errors}")
+
+        # Invalid rollout: opt_A alone => 3/20 = 15.0% > 10.0%
+        bad_row = dict(good_row)
+        bad_row["allocations_json"] = json.dumps(
+            [{"ad_variant_id": fail_leg.ad_id, "scope": {"scope_id": fail_leg.scope_id}, "allocation_usd": 60}],
+            separators=(",", ":"),
+        )
+        bad_row["unallocated_budget_usd"] = "120"
+        v_bad = self.verifier.verify_row(req, bad_row, bundle=bundle, rules=rules)
+        self.assertFalse(v_bad.passed)
+        self.assertIn("Combined discrete bundle violates secondary guardrail", " | ".join(v_bad.errors))
 
 
 if __name__ == "__main__":
